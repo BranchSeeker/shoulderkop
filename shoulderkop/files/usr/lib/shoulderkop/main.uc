@@ -30,6 +30,23 @@ const CRON_LINE = "/usr/bin/shoulderkop update";
 const DIAG_CRON_LINE = "/usr/bin/shoulderkop diag --quiet";
 const RCLINK = "/etc/rc.d/S99shoulderkop";
 
+// Отсоединённый запуск из LuCI: кнопки ходят в rpcd (fs.exec → file.exec),
+// а rpcd обрывает вызов и убивает процесс на 30-й секунде (option timeout в
+// /etc/config/rpcd). Полный update на живом роутере идёт минуту-полторы:
+// раскладка секций плюс restart с ожиданием podkop. Поэтому из веба процесс
+// уходит в фон и пишет туда же отчёт, а страница опрашивает `status` (busy).
+const RUN_LOG = "/tmp/shoulderkop.run.log";
+
+// Импорт подписки с телефона (приложение Fast4G, схема fast4g://pair):
+// телефон сканирует QR, видит fast4g://pair?host=<lan>:<port>&token=<t> и
+// делает POST http://<lan>:<port>/pair с {"token":…,"subscription_url":…}.
+// Принимает CGI /usr/share/shoulderkop/pair/pair (uhttpd на LAN-адресе,
+// init.d/shoulderkop-pair). Токен одноразовый и живёт PAIR_TTL секунд.
+const PAIR_FILE = "/tmp/shoulderkop-pair.json";
+const PAIR_DONE = "/tmp/shoulderkop-pair.done";
+const PAIR_TTL = 600;
+const PAIR_PORT = 8474;
+
 // UA захардкожен: Remnawave отдаёт Xray JSON (а не заглушку) только для Happ.
 // Пишется в конфиг при установке/запуске, из интерфейса не редактируется.
 const UA = "Happ/2.7.0";
@@ -1283,6 +1300,10 @@ function cmd_status() {
 
 	st.self_update = selfupd.status();
 
+	// Идёт отсоединённый update/apply (лок podkopctl): страница по этому флагу
+	// понимает, что запуск из веба ещё работает, и не показывает старый отчёт.
+	st.busy = podkopctl.locked();
+
 	print(sprintf("%J", st));
 	return 0;
 }
@@ -1486,7 +1507,169 @@ function cmd_diag(argv) {
 	return r.ok ? 0 : 1;
 }
 
+// --- импорт подписки с телефона (Fast4G pairing) ----------------------------
+//
+// `shoulderkop pair` печатает приглашение для QR и пишет одноразовый токен;
+// `shoulderkop pair --status [--json]` — состояние (waiting/done/expired).
+// Приём — CGI на LAN-адресе роутера (uhttpd из init.d/shoulderkop-pair):
+// наружу порт не смотрит, единственная защита — одноразовый токен и TTL.
+
+function lan_ip() {
+	let ip = trim(uci_get("network", "lan", "ipaddr"));
+	if (ip == "")
+		return "192.168.1.1";
+	let slash = index(ip, "/");
+	if (slash >= 0)
+		ip = substr(ip, 0, slash);
+	return ip;
+}
+
+function pair_port() {
+	let p = int("" + uci_get("shoulderkop", "settings", "pair_port"));
+	return (p > 0) ? p : PAIR_PORT;
+}
+
+function pair_token() {
+	let t = "";
+	for (let i = 0; i < 2; i++)
+		t += replace(trim("" + fs.readfile("/proc/sys/kernel/random/uuid")), "-", "");
+	return substr(t, 0, 48);
+}
+
+// QR рисует qrencode (пакет из фида). Нет его — отдаём null, страница покажет
+// приглашение текстом: сам импорт работает и без картинки.
+function qr_svg(text) {
+	if (system("command -v qrencode >/dev/null 2>&1") != 0)
+		return null;
+
+	let out = "/tmp/.shoulderkop.qr.svg";
+	try { fs.unlink(out); } catch (e) {}
+	quiet("qrencode -t SVG -o " + out + " -m 2 -s 5 '" + text + "'");
+
+	let svg = fs.readfile(out);
+	try { fs.unlink(out); } catch (e) {}
+	if (svg == null || length(trim("" + svg)) == 0)
+		return null;
+
+	svg = "" + svg;
+	// LuCI вставляет ответ в innerHTML: XML-пролог и комментарий qrencode там
+	// лишние, оставляем только сам <svg>
+	let at = index(svg, "<svg");
+	if (at > 0)
+		svg = substr(svg, at);
+	return svg;
+}
+
+function pair_status(as_json) {
+	let st = null;
+	let raw = fs.readfile(PAIR_FILE);
+	if (raw != null) {
+		try { st = json(raw); } catch (e) { st = null; }
+	}
+
+	let done = fs.readfile(PAIR_DONE);
+	let state = "idle";
+	let url = "";
+	if (done != null && trim("" + done) != "") {
+		state = "done";
+		url = trim("" + done);
+	} else if (st != null) {
+		if (st.expires != null && time() > st.expires)
+			state = "expired";
+		else
+			state = "waiting";
+	}
+
+	if (as_json) {
+		print(sprintf("%J", {
+			state: state,
+			url: url,
+			expires: (st != null) ? st.expires : 0,
+			host: (st != null) ? st.host : "",
+			port: (st != null) ? st.port : 0
+		}) + "\n");
+	} else {
+		print(state + ((url != "") ? (": " + url) : "") + "\n");
+	}
+	return 0;
+}
+
+function cmd_pair(argv) {
+	let as_json = false;
+	let want_status = false;
+	let ttl = 0;
+
+	for (let i = 1; i < length(argv); i++) {
+		let v = argv[i];
+		if (v == "--json")
+			as_json = true;
+		else if (v == "--status")
+			want_status = true;
+		else if (substr(v, 0, 6) == "--ttl=")
+			ttl = int(substr(v, 6));
+	}
+
+	if (want_status)
+		return pair_status(as_json);
+
+	let token = pair_token();
+	let ip = lan_ip();
+	let port = pair_port();
+	if (ttl <= 0)
+		ttl = PAIR_TTL;
+
+	let uri = "fast4g://pair?host=" + ip + ":" + port + "&token=" + token;
+	let expires = time() + ttl;
+
+	fs.writefile(PAIR_FILE, sprintf("%J", {
+		token: token, host: ip, port: port, uri: uri,
+		created: time(), expires: expires
+	}) + "\n");
+	try { fs.unlink(PAIR_DONE); } catch (e) {}
+
+	let svg = qr_svg(uri);
+
+	if (as_json) {
+		print(sprintf("%J", { uri: uri, host: ip, port: port, token: token,
+			ttl: ttl, expires: expires, svg: svg }) + "\n");
+	} else {
+		print(uri + "\n");
+		if (svg == null)
+			print("qrencode не установлен — QR не нарисовать (opkg install qrencode)\n");
+	}
+	return 0;
+}
+
+// --- отсоединённый запуск (кнопки LuCI) -------------------------------------
+
+function shq(s) {
+	return "'" + replace("" + s, "'", "'\\''") + "'";
+}
+
+// Запускает ту же команду без --detach отдельным процессом и сразу выходит.
+// </dev/null и >файл обязательны: иначе потомок держит канал rpcd открытым,
+// и file.exec всё равно ждёт его завершения — те самые 30 секунд.
+function cmd_detach(argv) {
+	let line = "/usr/bin/shoulderkop";
+	for (let i = 0; i < length(argv); i++) {
+		if (argv[i] == "--detach")
+			continue;
+		line += " " + shq(argv[i]);
+	}
+	system("( " + line + " </dev/null >" + RUN_LOG + " 2>&1 & )");
+	print(sprintf("%J", { status: "started", started: true, at: time(), log: RUN_LOG }) + "\n");
+	return 0;
+}
+
+let detach = false;
+for (let v in ARGV)
+	if (v == "--detach")
+		detach = true;
+
 let cmd = ARGV[0] || "help";
+
+if (detach)
+	exit(cmd_detach(ARGV));
 
 if (cmd == "convert") {
 	exit(cmd_convert(ARGV[1]));
@@ -1506,9 +1689,11 @@ if (cmd == "convert") {
 	exit(cmd_schedule(ARGV[1] == "off"));
 } else if (cmd == "diag") {
 	exit(cmd_diag(ARGV));
+} else if (cmd == "pair") {
+	exit(cmd_pair(ARGV));
 } else if (cmd == "upgrade" || cmd == "selfupdate" || cmd == "self-update") {
 	exit(cmd_selfupdate(ARGV));
 } else {
-	print("usage: shoulderkop <convert|update|apply|list_servers|links|status|schedule|diag|upgrade|self-update> [--rebuild] [--url=..] [--interval=1h] [--urltest=30s] [--schedule=0|1] [--auto-update=0|1] [--yt-lists=youtube] [--eu-lists=russia_inside,telegram] [--section=yt|eu] [--file=..] [--json] [--grouped] [--podkop] [--force] [--mirror=https://gh-proxy.com/] [off]");
+	print("usage: shoulderkop <convert|update|apply|list_servers|links|status|schedule|diag|pair|upgrade|self-update> [--rebuild] [--url=..] [--interval=1h] [--urltest=30s] [--schedule=0|1] [--auto-update=0|1] [--yt-lists=youtube] [--eu-lists=russia_inside,telegram] [--detach] [--ttl=600] [--status] [--file=..] [--json] [--grouped] [--podkop] [--force] [--mirror=https://gh-proxy.com/] [off]");
 	exit(2);
 }

@@ -198,6 +198,30 @@ shoulderkop:
 со старой версии счётчика ещё нет: если в этот момент одна из ссылок уже истекла, один
 раз нажмите «Пересобрать секции».
 
+## Импорт подписки с телефона (QR)
+
+Если подписка уже есть в приложении Fast4G на телефоне, ссылку можно не переписывать
+руками: LuCI → **Сервисы → Shoulderkop** → **«Показать QR»**.
+
+- Роутер показывает QR с приглашением `fast4g://pair?host=<LAN-адрес>:<port>&token=…`.
+  Телефон (в той же Wi-Fi сети) сканирует его в Fast4G и присылает ссылку на
+  `POST http://<LAN-адрес>:<port>/pair`.
+- Приём — отдельный uhttpd только на LAN-адресе роутера (`init.d/shoulderkop-pair`,
+  порт `pair_port`, по умолчанию 8474), наружу порт не смотрит. QR одноразовый и живёт
+  10 минут; единственная защита, кроме токена, — то, что порт слушается только в LAN.
+- Полученная ссылка пишется в `subscription_url` и сразу запускается обычный `update`
+  (скачивание, раскладка секций, перезапуск podkop) — страница дожидается конца и
+  перерисовывается.
+- Картинку рисует `qrencode` (пакет из фида, LuCI-пакет тянет его зависимостью). Без
+  него страница показывает приглашение текстом, импорт работает.
+- Выключить приём: `uci set shoulderkop.settings.pair_port=0; uci commit shoulderkop;
+  /etc/init.d/shoulderkop-pair restart`.
+
+Кнопки обновления в LuCI запускают работу в фоне (`--detach`) и опрашивают
+`shoulderkop status`: полный `update` идёт минуту-полторы, а rpcd обрывает вызов
+`fs.exec` на 30-й секунде (`option timeout` в `/etc/config/rpcd`), поэтому держать
+запуск внутри запроса нельзя.
+
 ## Использование
 
 LuCI → **Сервисы → Shoulderkop**: ссылка подписки, два списка сообщества и кнопки
@@ -212,8 +236,13 @@ shoulderkop list_servers      # серверы из кэша
 shoulderkop links             # outbounds подписки → vless:// ссылки
 shoulderkop convert FILE      # разобрать файл подписки: active / expired / empty
 shoulderkop diag [--force]    # проверить сеть и, если можно, починить
+shoulderkop pair [--json]     # приглашение для QR (fast4g://pair), ждёт телефон
+shoulderkop pair --status     # состояние приёма: waiting / done / expired
 shoulderkop upgrade [--check] # обновить сам пакет с GitHub Releases
 ```
+
+`--detach` есть у любой команды: работа уходит в отдельный процесс, а в stdout
+печатается `{"status":"started"}` — так кнопки LuCI и не упираются в таймаут rpcd.
 
 `update` и `status` печатают один JSON. Поля отчёта: `status` (`active` / `expired` /
 `error` / `busy` — лок занят другим запуском, ничего не делали), `count`, `mode`

@@ -80,7 +80,9 @@ function hookAfterApply() {
 	appliedHooked = true;
 
 	document.addEventListener('uci-applied', function () {
-		fs.exec('/usr/bin/shoulderkop', [ 'apply' ]).then(function () {
+		// --detach: apply перезапускает podkop и идёт дольше таймаута rpcd,
+		// поэтому процесс уходит в фон (подробности — в runDetached)
+		fs.exec('/usr/bin/shoulderkop', [ 'apply', '--detach' ]).then(function () {
 			return fs.exec('/usr/bin/shoulderkop', [ 'schedule' ]);
 		}).catch(function (e) {
 			ui.addNotification(null, E('p', {}, _('Не удалось обновить секции: ') + errText(e)), 'error');
@@ -639,32 +641,92 @@ function reportNodes(r) {
 	return out;
 }
 
+// ---- запуск, который не умирает по таймауту rpcd -------------------------
+
+// Кнопки ходят в rpcd (fs.exec → file.exec), а rpcd обрывает вызов и убивает
+// процесс на 30-й секунде (option timeout в /etc/config/rpcd). Полный
+// update/apply идёт дольше: раскладка секций плюс перезапуск podkop с
+// ожиданием. Поэтому работа уходит в фон (`--detach`), а страница опрашивает
+// `shoulderkop status`: поле busy показывает, что запуск ещё идёт, готовый
+// отчёт лежит в том же status.
+var RUN_POLL_MS = 2000;
+var RUN_FIRST_POLL_MS = 1500;
+var RUN_TIMEOUT_MS = 300000;
+
+function statusNow() {
+	return fs.exec('/usr/bin/shoulderkop', [ 'status' ]).then(function (res) {
+		try { return JSON.parse((res.stdout || '').trim()); }
+		catch (e) { return null; }
+	});
+}
+
+function runDetached(args, onBusy) {
+	var started = Date.now();
+	var saw_busy = false;
+
+	return fs.exec('/usr/bin/shoulderkop', args.concat([ '--detach' ])).then(function () {
+		function tick() {
+			return statusNow().then(function (st) {
+				var busy = (st != null && st.busy === true);
+
+				if (busy) {
+					saw_busy = true;
+					if (onBusy)
+						onBusy(st);
+				}
+
+				var elapsed = Date.now() - started;
+
+				// busy не видели (лок не успел взяться или запуск упал сразу) —
+				// ждём ещё пару секунд, потом отдаём как есть
+				if (!busy && (saw_busy || elapsed > 8000))
+					return st;
+				if (elapsed > RUN_TIMEOUT_MS)
+					return st;
+
+				return new Promise(function (resolve) {
+					window.setTimeout(resolve, RUN_POLL_MS);
+				}).then(tick);
+			});
+		}
+
+		return new Promise(function (resolve) {
+			window.setTimeout(resolve, RUN_FIRST_POLL_MS);
+		}).then(tick);
+	});
+}
+
 // Сохранить настройки и обновить секции.
 // rebuild = true — сначала удалить все секции skop_* из podkop и создать заново.
 function doUpdate(ctx, rebuild) {
 	var title = rebuild ? _('Пересобрать секции') : _('Обновить подписку');
+	var seconds = E('p', {}, '');
+	var note = E('p', {}, _('Запуск идёт в фоне: скачивание подписки, раскладка секций и перезапуск podkop. Обычно это занимает до двух минут — окно можно не закрывать.'));
 
 	ui.showModal(title, [ E('p', { class: 'spinning' }, _('Применяю настройки…')) ]);
 
 	updateArgs(ctx, rebuild).then(function (args) {
-		ui.showModal(title, [ E('p', { class: 'spinning' },
-			rebuild ? _('Заново собираю секции Podkop…') : _('Скачиваю подписку и раскладываю секции…')) ]);
+		var started = Date.now();
 
-		return fs.exec('/usr/bin/shoulderkop', args).then(function (res) {
-			return fs.exec('/usr/bin/shoulderkop', [ 'schedule' ]).then(function () { return res; });
+		ui.showModal(title, [ E('p', { class: 'spinning' },
+			rebuild ? _('Заново собираю секции Podkop…') : _('Скачиваю подписку и раскладываю секции…')), note, seconds ]);
+
+		return runDetached(args, function () {
+			seconds.textContent = _('выполняется: ') + Math.round((Date.now() - started) / 1000) + _(' с');
+		}).then(function (st) {
+			return fs.exec('/usr/bin/shoulderkop', [ 'schedule' ]).then(function () { return st; });
 		});
-	}).then(function (res) {
-		var text = (res.stdout || '').trim();
+	}).then(function (st) {
 		var body;
 
-		try {
-			body = reportNodes(JSON.parse(text));
+		if (st == null) {
+			body = [ E('p', {}, _('Не удалось получить состояние после запуска — обновите страницу.')) ];
 		}
-		catch (e) {
-			body = [
-				E('p', {}, _('Код выхода: ') + res.code),
-				E('pre', {}, text || (res.stderr || '') || _('нет вывода'))
-			];
+		else if (st.busy === true) {
+			body = [ E('p', {}, _('Запуск ещё идёт (podkop перезапускается). Обновите страницу через минуту — отчёт появится в блоке «Состояние».')) ];
+		}
+		else {
+			body = reportNodes(st);
 		}
 
 		ui.showModal(title, body.concat([ closeBtn(function () { location.reload(); }) ]));
@@ -674,6 +736,93 @@ function doUpdate(ctx, rebuild) {
 			closeBtn()
 		]);
 	});
+}
+
+// ---- импорт подписки с телефона (QR, приложение Fast4G) -------------------
+// QR кодирует fast4g://pair?host=...&token=..., приложение Fast4G сканирует
+// его и присылает ссылку на LAN-адрес роутера (CGI /pair, init.d/shoulderkop-pair).
+
+function pairShow() {
+	var box = document.getElementById('shoulderkop-pair-qr');
+	var note = document.getElementById('shoulderkop-pair-note');
+	if (!box || !note)
+		return Promise.resolve();
+
+	box.style.display = 'none';
+	box.innerHTML = '';
+	box.style.wordBreak = '';
+	note.textContent = _('Готовлю QR…');
+
+	return fs.exec('/usr/bin/shoulderkop', [ 'pair', '--json' ]).then(function (res) {
+		var j = {};
+		try { j = JSON.parse((res.stdout || '').trim()); } catch (e) { j = {}; }
+		if (!j.uri)
+			throw new Error(_('не удалось создать приглашение'));
+
+		if (j.svg) {
+			box.innerHTML = j.svg;
+			note.textContent = _('Откройте Fast4G на телефоне: Подписка → Управление устройствами → Сканировать QR. Телефон и роутер — в одной Wi-Fi сети.');
+		}
+		else {
+			box.textContent = j.uri;
+			box.style.wordBreak = 'break-all';
+			note.textContent = _('qrencode не установлен — показываю приглашение текстом (opkg install qrencode).');
+		}
+		box.style.display = 'block';
+
+		return pairWait();
+	}).catch(function (e) {
+		note.textContent = _('Ошибка: ') + errText(e);
+	});
+}
+
+function pairWait() {
+	var note = document.getElementById('shoulderkop-pair-note');
+	var started = 0;
+
+	function waitRun() {
+		statusNow().then(function (st) {
+			var busy = (st != null && st.busy === true);
+			var elapsed = Date.now() - started;
+
+			if ((!busy && elapsed > 8000) || elapsed > RUN_TIMEOUT_MS)
+				location.reload();
+			else
+				window.setTimeout(waitRun, RUN_POLL_MS);
+		}).catch(function () {
+			window.setTimeout(waitRun, RUN_POLL_MS);
+		});
+	}
+
+	function tick() {
+		return fs.exec('/usr/bin/shoulderkop', [ 'pair', '--status', '--json' ]).then(function (res) {
+			var j = {};
+			try { j = JSON.parse((res.stdout || '').trim()); } catch (e) { j = {}; }
+
+			if (j.state === 'done') {
+				if (note)
+					note.textContent = _('Подписка получена с телефона, раскладываю секции…');
+				ui.addTimeLimitedNotification(null,
+					E('p', {}, _('Подписка передана с телефона, применяю (до двух минут)…')), 6000, 'info');
+				started = Date.now();
+				// update уже запущен CGI-скриптом: ждём, пока снимется busy,
+				// и перерисовываем страницу с готовым отчётом
+				window.setTimeout(waitRun, RUN_FIRST_POLL_MS);
+				return;
+			}
+			if (j.state === 'expired' || j.state === 'idle') {
+				if (note)
+					note.textContent = _('QR устарел — нажмите «Показать QR» ещё раз.');
+				return;
+			}
+
+			window.setTimeout(tick, 2500);
+		}).catch(function () {
+			window.setTimeout(tick, 3000);
+		});
+	}
+
+	return tick();
 }
 
 // ---- состояние ------------------------------------------------------------
@@ -818,6 +967,30 @@ return view.extend({
 		o.placeholder = 'https://…';
 		o.rmempty = false;
 		ctx.url = o;
+
+		// Импорт с телефона: приложение Fast4G сканирует QR и присылает ссылку
+		// на LAN-адрес роутера (CGI /pair, init.d/shoulderkop-pair).
+		o = s.option(form.DummyValue, '_pair', '\u00a0');
+		o.rawhtml = true;
+		o.cfgvalue = function () {
+			return E('div', { style: 'max-width:60em' }, [
+				E('div', {}, _('Подписка уже есть в приложении Fast4G на телефоне? Подключите телефон к Wi-Fi этого роутера и нажмите «Показать QR» — ссылка приедет на роутер и применится сама.')),
+				E('div', { class: 'cbi-button-row', style: 'margin-top:6px' }, [
+					E('button', {
+						class: 'cbi-button cbi-button-action',
+						click: function () { pairShow(); }
+					}, _('Показать QR'))
+				]),
+				E('div', {
+					id: 'shoulderkop-pair-qr',
+					style: 'display:none;background:#fff;padding:8px;border-radius:8px;margin-top:8px;width:max-content'
+				}),
+				E('div', {
+					id: 'shoulderkop-pair-note',
+					style: 'margin-top:6px;color:#666;font-size:90%'
+				}, _('QR одноразовый и живёт 10 минут. Телефон должен быть подключён к Wi-Fi этого роутера.'))
+			]);
+		};
 
 		// Списки сообщества — настоящий редактор секций: что выбрано, то и лежит
 		// в podkop; пусто — секция ничего не заворачивает.

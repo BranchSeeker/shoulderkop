@@ -1,0 +1,82 @@
+#!/bin/sh
+# POST /pair — приём ссылки на подписку с телефона (схема fast4g://pair).
+#
+# Приложение Fast4G сканирует QR, видит fast4g://pair?host=<lan>:<port>&token=<t>
+# и делает POST http://<lan>:<port>/pair с телом
+#   {"token":"<t>","subscription_url":"https://..."}
+# Токен и срок жизни лежит в /tmp/shoulderkop-pair.json (его пишет
+# `shoulderkop pair`), успешный приём отмечается в /tmp/shoulderkop-pair.done —
+# по нему LuCI показывает «подписка получена». Дальше запускается обычный
+# `shoulderkop update --detach` (та же раскладка секций, что у кнопки в вебе).
+#
+# Скрипт выполняется uhttpd-ом на LAN-адресе роутера (init.d/shoulderkop-pair),
+# поэтому наружу порт не смотрит; единственная защита — одноразовый токен.
+
+PAIR=/tmp/shoulderkop-pair.json
+DONE=/tmp/shoulderkop-pair.done
+
+# каждый заход и каждый ответ — в syslog: при разборе «телефон не передал
+# подписку» сразу видно, дошёл ли запрос и чем он закончился
+logger -t shoulderkop-pair "hit ${REQUEST_METHOD:-?} ${REQUEST_URI:-?} from ${REMOTE_ADDR:-?} len=${CONTENT_LENGTH:-0}"
+
+reply() { # код reason тело
+	logger -t shoulderkop-pair "reply $1 $3 from ${REMOTE_ADDR:-?}"
+	printf 'Status: %s %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' \
+		"$1" "$2" "$3"
+	exit 0
+}
+
+[ "$REQUEST_METHOD" = "POST" ] || reply 405 "Method Not Allowed" '{"ok":false,"error":"method"}'
+
+len="${CONTENT_LENGTH:-0}"
+case "$len" in ""|*[!0-9]*) len=0 ;; esac
+[ "$len" -gt 4096 ] && len=4096
+
+raw=""
+if [ "$len" -gt 0 ]; then
+	raw=$(dd bs=1 count="$len" 2>/dev/null)
+else
+	raw=$(dd bs=1024 count=4 2>/dev/null)
+fi
+
+# Приложение Fast4G (Dart) отправляет тело chunked: uhttpd тогда НЕ выставляет
+# CONTENT_LENGTH и отдаёт тело как есть, с обвязкой "<hex>CRLF<json>CRLF0CRLFCRLF".
+# Строки-размеры (чистый hex) выбрасываем, остальное склеиваем в одну строку.
+body=$(printf '%s' "$raw" | tr -d '\r' | awk 'length($0) > 0 && $0 !~ /^[0-9a-fA-F]+$/ { printf "%s", $0 }')
+[ -n "$body" ] || body=$(printf '%s' "$raw" | tr -d '\r\n')
+[ -n "$body" ] || reply 400 "Bad Request" '{"ok":false,"error":"empty"}'
+
+token=$(printf '%s' "$body" | jsonfilter -e '@.token' 2>/dev/null)
+sub=$(printf '%s' "$body" | jsonfilter -e '@.subscription_url' 2>/dev/null)
+
+[ -f "$PAIR" ] || reply 403 "Forbidden" '{"ok":false,"error":"no_session"}'
+[ -n "$token" ] || reply 400 "Bad Request" '{"ok":false,"error":"no_token"}'
+
+want=$(jsonfilter -e '@.token' < "$PAIR" 2>/dev/null)
+exp=$(jsonfilter -e '@.expires' < "$PAIR" 2>/dev/null)
+now=$(date +%s)
+if [ -n "$exp" ] && [ "$now" -gt "$exp" ]; then
+	reply 403 "Forbidden" '{"ok":false,"error":"expired"}'
+fi
+[ "$token" = "$want" ] || reply 403 "Forbidden" '{"ok":false,"error":"bad_token"}'
+
+case "$sub" in
+	http://*|https://*) ;;
+	*) reply 400 "Bad Request" '{"ok":false,"error":"bad_url"}' ;;
+esac
+[ "${#sub}" -le 1024 ] || reply 400 "Bad Request" '{"ok":false,"error":"too_long"}'
+
+uci -q delete shoulderkop.settings.subscription_url
+uci -q add_list "shoulderkop.settings.subscription_url=$sub" || \
+	reply 500 "Internal Server Error" '{"ok":false,"error":"uci"}'
+uci -q commit shoulderkop || \
+	reply 500 "Internal Server Error" '{"ok":false,"error":"uci_commit"}'
+
+printf '%s\n' "$sub" > "$DONE"
+rm -f "$PAIR"
+
+# обычное обновление: скачивание подписки и раскладка секций podkop.
+# --detach — процесс уходит в фон сам (rpcd/uhttpd его не ждут).
+[ -x /usr/bin/shoulderkop ] && /usr/bin/shoulderkop update --detach >/dev/null 2>&1 &
+
+reply 200 "OK" '{"ok":true}'

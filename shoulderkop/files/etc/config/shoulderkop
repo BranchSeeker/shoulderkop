@@ -17,6 +17,10 @@ config settings 'settings'
 	option urltest_interval '30s'
 	option enable_schedule '1'
 
+	# Порт приёма подписки с телефона (QR в LuCI, приложение Fast4G). Слушается
+	# только LAN-адрес роутера; 0 — импорт с телефона выключен.
+	option pair_port '8474'
+
 	# Автообновление пакета shoulderkop с GitHub Releases. По умолчанию
 	# выключено: ставим только версию новее установленной, с проверкой
 	# SHA256SUMS и откатом на прежнюю при любой ошибке.
