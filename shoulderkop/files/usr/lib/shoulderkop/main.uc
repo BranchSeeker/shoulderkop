@@ -25,6 +25,7 @@ let podkopctl = require("podkopctl");
 
 const CACHE = "/tmp/shoulderkop.cache.json";
 const STATE = "/tmp/shoulderkop.state.json";
+const PROGRESS = "/tmp/shoulderkop.progress.json";
 const CRONTAB = "/etc/crontabs/root";
 const CRON_LINE = "/usr/bin/shoulderkop update";
 const DIAG_CRON_LINE = "/usr/bin/shoulderkop diag --quiet";
@@ -520,11 +521,28 @@ function write_state(result) {
 	fs.writefile(STATE, sprintf("%J", result));
 }
 
+// Этап текущего запуска — для окна прогресса в LuCI. Страница опрашивает
+// status и пишет, что происходит: скачивание → раскладка секций → restart.
+// Файл в /tmp: переживает перезагрузку страницы, но не роутера.
+function progress(stage) {
+	fs.writefile(PROGRESS, sprintf("%J", { stage: stage, at: time() }) + "\n");
+}
+
+function read_progress() {
+	let raw = fs.readfile(PROGRESS);
+	if (raw == null || trim("" + raw) == "")
+		return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
 // лок на путь «запись конфига podkop → restart → ожидание»: берётся в
 // cmd_update/cmd_apply и снимается здесь же, на любом выходе
 let lock_held = false;
 
 function finish(result, code) {
+	// этап «готово» ставим до снятия лока: страница видит finished-состояние
+	// и не путает его с ещё идущим запуском
+	progress("done");
 	if (lock_held) {
 		podkopctl.lock_release();
 		lock_held = false;
@@ -747,6 +765,7 @@ function cmd_update(a) {
 	migrate_settings();
 	save_settings(a);
 
+	progress("fetch");
 	let fetched = fetch_nodes();
 	let nodes = fetched.nodes;
 	let suspended = lifecycle.is_suspended();
@@ -833,6 +852,7 @@ function cmd_update(a) {
 	}
 
 	// раскладка: rebuild = «Пересобрать секции» или подписок стало меньше
+	progress("apply");
 	let result = apply_nodes(nodes, fetched.errors, fetched.warnings,
 		{ rebuild: (a.rebuild || shrink) });
 	result.updated = time();
@@ -855,6 +875,7 @@ function cmd_update(a) {
 
 	if (suspended) {
 		// подписка снова активна — resume() сам вернёт автозапуск и поднимет podkop
+		progress("restart");
 		let r = lifecycle.resume();
 		result.resumed = r.resumed;
 		result.resume_actions = r.actions;
@@ -866,6 +887,7 @@ function cmd_update(a) {
 		tunnel_report(result, r, null);
 	} else {
 		// сразу после раскладки: restart (не reload) и ожидание готовности
+		progress("restart");
 		tunnel_restart(result);
 	}
 	result.internet_ok = diagmod.internet_ok();
@@ -891,6 +913,7 @@ function cmd_apply(a) {
 
 	migrate_settings();
 	save_settings(a);
+	progress("apply");
 
 	let raw = fs.readfile(CACHE);
 	let cache = null;
@@ -951,6 +974,7 @@ function cmd_apply(a) {
 	result.restart_attempts = 0;
 
 	if (suspended) {
+		progress("restart");
 		let r = lifecycle.resume();
 		result.resumed = r.resumed;
 		result.resume_actions = r.actions;
@@ -961,6 +985,7 @@ function cmd_apply(a) {
 		// tunnel_up/dns_ok — из ожидания внутри resume()
 		tunnel_report(result, r, null);
 	} else {
+		progress("restart");
 		tunnel_restart(result);
 	}
 	result.internet_ok = diagmod.internet_ok();
@@ -1302,7 +1327,9 @@ function cmd_status() {
 
 	// Идёт отсоединённый update/apply (лок podkopctl): страница по этому флагу
 	// понимает, что запуск из веба ещё работает, и не показывает старый отчёт.
+	// progress — этап запуска (fetch/apply/restart/done) для окна прогресса.
 	st.busy = podkopctl.locked();
+	st.progress = read_progress();
 
 	print(sprintf("%J", st));
 	return 0;

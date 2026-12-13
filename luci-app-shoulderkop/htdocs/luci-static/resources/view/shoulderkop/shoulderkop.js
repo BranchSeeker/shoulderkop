@@ -649,8 +649,11 @@ function reportNodes(r) {
 // ожиданием. Поэтому работа уходит в фон (`--detach`), а страница опрашивает
 // `shoulderkop status`: поле busy показывает, что запуск ещё идёт, готовый
 // отчёт лежит в том же status.
+// `shoulderkop status`: busy — запуск ещё идёт, progress — на каком он этапе,
+// готовый отчёт лежит в том же status.
 var RUN_POLL_MS = 2000;
 var RUN_FIRST_POLL_MS = 1500;
+var RUN_START_GRACE_MS = 20000;
 var RUN_TIMEOUT_MS = 300000;
 
 function statusNow() {
@@ -660,7 +663,31 @@ function statusNow() {
 	});
 }
 
-function runDetached(args, onBusy) {
+// Что происходит прямо сейчас — по st.progress.stage от бэкенда
+// (fetch → apply → restart → done).
+function stageText(st) {
+	var stage = (st != null && st.progress != null) ? st.progress.stage : null;
+
+	switch (stage) {
+	case 'fetch':
+		return _('Скачиваю подписку…');
+	case 'apply':
+		return _('Раскладываю секции podkop…');
+	case 'restart':
+		return _('Перезапускаю podkop и жду готовности…');
+	case 'done':
+		return _('Готово');
+	}
+
+	return null;
+}
+
+function elapsedText(started) {
+	return _('прошло: ') + Math.round((Date.now() - started) / 1000) + _(' с');
+}
+
+// onTick(st) зовут на каждом опросе, пока обновление идёт
+function runDetached(args, onTick) {
 	var started = Date.now();
 	var saw_busy = false;
 
@@ -669,17 +696,19 @@ function runDetached(args, onBusy) {
 			return statusNow().then(function (st) {
 				var busy = (st != null && st.busy === true);
 
-				if (busy) {
+				if (busy)
 					saw_busy = true;
-					if (onBusy)
-						onBusy(st);
-				}
+				if (onTick)
+					onTick(st);
 
 				var elapsed = Date.now() - started;
 
-				// busy не видели (лок не успел взяться или запуск упал сразу) —
-				// ждём ещё пару секунд, потом отдаём как есть
-				if (!busy && (saw_busy || elapsed > 8000))
+				// busy видели и он снялся — запуск закончился. Не видели вовсе
+				// (лок держит чужой запуск или команда не стартовала) — ждём
+				// запас и отдаём что есть.
+				if (saw_busy && !busy)
+					return st;
+				if (!saw_busy && elapsed > RUN_START_GRACE_MS)
 					return st;
 				if (elapsed > RUN_TIMEOUT_MS)
 					return st;
@@ -696,24 +725,54 @@ function runDetached(args, onBusy) {
 	});
 }
 
+// Общее окно хода работы: этап, пояснение и счётчик секунд.
+function progressDialog(title, intro, extra) {
+	var stage = E('p', { class: 'spinning' }, intro);
+	var seconds = E('p', {}, '');
+	var started = Date.now();
+	var nodes = [ stage ];
+
+	if (extra)
+		nodes.push(extra);
+	nodes.push(seconds);
+
+	ui.showModal(title, nodes);
+
+	var timer = window.setInterval(function () {
+		seconds.textContent = elapsedText(started);
+	}, 1000);
+
+	return {
+		started: started,
+		setStage: function (st) {
+			var t = stageText(st);
+			if (t && t !== _('Готово'))
+				stage.textContent = t;
+		},
+		stop: function () {
+			if (timer)
+				window.clearInterval(timer);
+			timer = null;
+		}
+	};
+}
+
 // Сохранить настройки и обновить секции.
 // rebuild = true — сначала удалить все секции skop_* из podkop и создать заново.
 function doUpdate(ctx, rebuild) {
 	var title = rebuild ? _('Пересобрать секции') : _('Обновить подписку');
-	var seconds = E('p', {}, '');
-	var note = E('p', {}, _('Запуск идёт в фоне: скачивание подписки, раскладка секций и перезапуск podkop. Обычно это занимает до двух минут — окно можно не закрывать.'));
 
 	ui.showModal(title, [ E('p', { class: 'spinning' }, _('Применяю настройки…')) ]);
 
 	updateArgs(ctx, rebuild).then(function (args) {
-		var started = Date.now();
+		var dlg = progressDialog(title,
+			rebuild ? _('Заново собираю секции Podkop…') : _('Скачиваю подписку…'),
+			E('p', {}, _('Запуск идёт в фоне: скачивание подписки, раскладка секций и перезапуск podkop. Обычно это занимает до двух минут — окно можно не закрывать.')));
 
-		ui.showModal(title, [ E('p', { class: 'spinning' },
-			rebuild ? _('Заново собираю секции Podkop…') : _('Скачиваю подписку и раскладываю секции…')), note, seconds ]);
-
-		return runDetached(args, function () {
-			seconds.textContent = _('выполняется: ') + Math.round((Date.now() - started) / 1000) + _(' с');
+		return runDetached(args, function (st) {
+			dlg.setStage(st);
 		}).then(function (st) {
+			dlg.stop();
 			return fs.exec('/usr/bin/shoulderkop', [ 'schedule' ]).then(function () { return st; });
 		});
 	}).then(function (st) {
@@ -776,23 +835,56 @@ function pairShow() {
 	});
 }
 
-function pairWait() {
-	var note = document.getElementById('shoulderkop-pair-note');
-	var started = 0;
+// Приём ссылки: CGI уже запустил обычный update — показываем его ход
+// (скачивание → раскладка → перезапуск) и в конце отчёт.
+function pairProgress(url) {
+	var title = _('Подписка с телефона');
+	var dlg = progressDialog(title, _('Скачиваю подписку…'),
+		E('p', { style: 'word-break:break-all;color:#666' }, url || ''));
+	var saw_busy = false;
 
-	function waitRun() {
+	function finish(st) {
+		dlg.stop();
+
+		var body = (st == null)
+			? [ E('p', {}, _('Не удалось получить состояние — обновите страницу.')) ]
+			: reportNodes(st);
+
+		ui.showModal(title, body.concat([ closeBtn(function () { location.reload(); }) ]));
+	}
+
+	function tick() {
 		statusNow().then(function (st) {
-			var busy = (st != null && st.busy === true);
-			var elapsed = Date.now() - started;
+			if (st == null) {
+				window.setTimeout(tick, RUN_POLL_MS);
+				return;
+			}
 
-			if ((!busy && elapsed > 8000) || elapsed > RUN_TIMEOUT_MS)
-				location.reload();
-			else
-				window.setTimeout(waitRun, RUN_POLL_MS);
+			dlg.setStage(st);
+
+			if (st.busy === true)
+				saw_busy = true;
+
+			var elapsed = Date.now() - dlg.started;
+
+			if (saw_busy && st.busy !== true)
+				return finish(st);
+			if (!saw_busy && elapsed > RUN_START_GRACE_MS)
+				return finish(st);
+			if (elapsed > RUN_TIMEOUT_MS)
+				return finish(st);
+
+			window.setTimeout(tick, 1500);
 		}).catch(function () {
-			window.setTimeout(waitRun, RUN_POLL_MS);
+			window.setTimeout(tick, 2000);
 		});
 	}
+
+	window.setTimeout(tick, RUN_FIRST_POLL_MS);
+}
+
+function pairWait() {
+	var note = document.getElementById('shoulderkop-pair-note');
 
 	function tick() {
 		return fs.exec('/usr/bin/shoulderkop', [ 'pair', '--status', '--json' ]).then(function (res) {
@@ -801,13 +893,11 @@ function pairWait() {
 
 			if (j.state === 'done') {
 				if (note)
-					note.textContent = _('Подписка получена с телефона, раскладываю секции…');
+					note.textContent = _('Подписка получена с телефона, применяю…');
 				ui.addTimeLimitedNotification(null,
-					E('p', {}, _('Подписка передана с телефона, применяю (до двух минут)…')), 6000, 'info');
-				started = Date.now();
-				// update уже запущен CGI-скриптом: ждём, пока снимется busy,
-				// и перерисовываем страницу с готовым отчётом
-				window.setTimeout(waitRun, RUN_FIRST_POLL_MS);
+					E('p', {}, _('Подписка передана с телефона, применяю…')), 4000, 'info');
+				// update запущен CGI-скриптом: показываем окно его этапов
+				pairProgress(j.url);
 				return;
 			}
 			if (j.state === 'expired' || j.state === 'idle') {
